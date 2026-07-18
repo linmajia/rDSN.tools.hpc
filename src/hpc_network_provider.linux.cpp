@@ -135,7 +135,7 @@ namespace dsn
                 _listen_fd = create_tcp_socket(&addr);
                 if (_listen_fd == -1)
                 {
-                    dassert(false, "cannot create listen socket");
+                    derror("cannot create listen socket");
                     return ERR_NETWORK_START_FAILED;
                 }
 
@@ -149,6 +149,8 @@ namespace dsn
                 if (listen(_listen_fd, SOMAXCONN) != 0)
                 {
                     dwarn("listen failed, err = %s", strerror(errno));
+                    close_socket(_listen_fd);
+                    _listen_fd = -1;
                     return ERR_NETWORK_START_FAILED;
                 }
 
@@ -158,10 +160,19 @@ namespace dsn
                 };
 
                 // bind for accept
-                _looper->bind_io_handle((dsn_handle_t)(intptr_t)_listen_fd, &_accept_event.callback,
-                    EPOLLIN | EPOLLET,
-                    nullptr // network_provider is a global object
+                error_code err =
+                    _looper->bind_io_handle((dsn_handle_t)(intptr_t)_listen_fd,
+                                            &_accept_event.callback,
+                                            EPOLLIN | EPOLLET,
+                                            nullptr // network_provider is a global object
                     );
+                if (err != ERR_OK)
+                {
+                    derror("bind listen socket to hpc io looper failed, err = %s", err.to_string());
+                    close_socket(_listen_fd);
+                    _listen_fd = -1;
+                    return ERR_NETWORK_START_FAILED;
+                }
             }
 
             return ERR_OK;
