@@ -71,7 +71,7 @@ namespace dsn {
             io_loop_callback _callback;
 
 # ifdef __linux__
-            void complete_aio(struct iocb* io, int bytes, int err);
+            void complete_aio(struct iocb* io, int64_t res, int64_t res2);
 
             io_context_t _ctx;
             int          _event_fd;

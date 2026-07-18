@@ -186,7 +186,14 @@ namespace dsn
             addr.sin_port = 0;
 
             auto sock = create_tcp_socket(&addr);
-            dassert(sock != -1, "create client tcp socket failed!");
+            if (sock == -1)
+            {
+                // do not abort on a recoverable socket-creation failure (e.g. fd
+                // exhaustion / EMFILE); construct a half-open client session that
+                // will fail gracefully at connect() time, mirroring how the asio
+                // provider defers the socket to connect time
+                derror("create client tcp socket failed!");
+            }
             message_parser_ptr parser(new_message_parser(_client_hdr_format));
             auto client = new hpc_rpc_session(sock, parser, *this, server_addr, true);
             rpc_session_ptr c(client);
@@ -481,7 +488,13 @@ namespace dsn
             : rpc_session(net, remote_addr, parser, is_client),
              _socket(sock)
         {
-            dassert(sock != -1, "invalid given socket handle");
+            if (sock == -1)
+            {
+                // a client session may be constructed with an invalid socket when
+                // create_tcp_socket failed (e.g. fd exhaustion); do not abort. The
+                // session stays half-open and connect() will fail it gracefully.
+                derror("invalid given socket handle");
+            }
             _sending_signature = 0;
             _sending_buffer_start_index = 0;
             _looper = nullptr;
@@ -602,7 +615,15 @@ namespace dsn
             if (!try_connecting())
                 return;
 
-            dassert(_socket != -1, "invalid given socket handle");
+            if (_socket == -1)
+            {
+                // the socket was never created (create_tcp_socket failed at session
+                // construction time); fail the connect gracefully instead of aborting,
+                // mirroring the ::connect() failure path below.
+                dwarn("(invalid socket) connect failed");
+                on_failure(true);
+                return;
+            }
 
             struct sockaddr_in addr;
             addr.sin_family = AF_INET;
