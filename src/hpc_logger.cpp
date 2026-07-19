@@ -456,10 +456,11 @@ namespace dsn
             // set next write ptr
             s_hpc_log_tls_info.next_write_ptr = ptr;
 
-            // dump critical logs on screen
+            // dump critical logs on screen; write to stderr (not stdout) so that
+            // stdout stays clean for machine-readable program output
             if (log_level >= LOG_LEVEL_WARNING)
             {
-                std::cout.write(ptr0, ptr - ptr0);
+                std::cerr.write(ptr0, ptr - ptr0);
             }
         }
 
