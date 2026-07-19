@@ -120,8 +120,18 @@ namespace dsn
 
             _looper = get_io_looper(node(), ctx.queue, ctx.mode);
 
-            dassert(channel == RPC_CHANNEL_TCP || channel == RPC_CHANNEL_UDP,
-                "invalid given channel %s", channel.to_string());
+            if (channel != RPC_CHANNEL_TCP && channel != RPC_CHANNEL_UDP)
+            {
+                // channel is a customizable_id that can be set from configuration
+                // (network.server.port().<CHANNEL> = <provider>), so a channel other
+                // than TCP/UDP is a recoverable misconfiguration, not a programming
+                // error. Abort here would coredump the whole host at startup; return a
+                // clean error via this function's existing error_code channel instead
+                // (mirrors the emulator sim_network_provider::start guard).
+                derror("invalid channel %s for hpc network provider, only TCP and UDP are supported",
+                       channel.to_string());
+                return ERR_NOT_IMPLEMENTED;
+            }
 
             _address.assign_ipv4(get_local_ipv4(), port);
 
