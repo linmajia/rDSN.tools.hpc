@@ -437,10 +437,11 @@ namespace dsn
             // set next write ptr
             s_tail_log_info.next_write_ptr = ptr;
 
-            // dump critical logs on screen
+            // dump critical logs on screen; write to stderr (not stdout) so that
+            // stdout stays clean for machine-readable program output
             if (log_level >= LOG_LEVEL_WARNING)
             {
-                std::cout << ptr0 << std::endl;
+                std::cerr << ptr0 << std::endl;
             }
         }
     }

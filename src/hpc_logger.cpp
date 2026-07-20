@@ -214,7 +214,13 @@ namespace dsn
             std::vector<std::string> sub_list;
             if (!dsn::utils::filesystem::get_subfiles(_log_dir, sub_list, false))
             {
-                dassert(false, "Fail to get subfiles in %s.", _log_dir.c_str());
+                // Do not abort during logger initialization if the log directory cannot be listed:
+                // skip scanning existing files and continue with a fresh index. Use stderr directly
+                // because the logging system is not fully initialized at this point. Existing logs are
+                // preserved because create_log_file() opens in append mode rather than truncating.
+                std::fprintf(stderr, "Fail to get subfiles in %s, skip scanning existing log files.\n",
+                    _log_dir.c_str());
+                sub_list.clear();
             }
 
             for (auto& fpath : sub_list)
@@ -251,6 +257,13 @@ namespace dsn
             std::stringstream log;
             log << _log_dir << "/log." << _index++ << ".txt";
             _current_log = new std::ofstream(log.str().c_str(), std::ofstream::out | std::ofstream::app | std::ofstream::binary);
+            if (!_current_log->is_open())
+            {
+                // opening the log file failed; report to stderr and continue. The
+                // logger keeps running (records for this file are dropped) rather
+                // than crashing the process. Append mode preserves any existing file.
+                std::fprintf(stderr, "failed to open log file %s\n", log.str().c_str());
+            }
             _current_log_file_bytes = 0;
 
             // TODO: move gc out of criticial path
@@ -443,10 +456,11 @@ namespace dsn
             // set next write ptr
             s_hpc_log_tls_info.next_write_ptr = ptr;
 
-            // dump critical logs on screen
+            // dump critical logs on screen; write to stderr (not stdout) so that
+            // stdout stays clean for machine-readable program output
             if (log_level >= LOG_LEVEL_WARNING)
             {
-                std::cout.write(ptr0, ptr - ptr0);
+                std::cerr.write(ptr0, ptr - ptr0);
             }
         }
 

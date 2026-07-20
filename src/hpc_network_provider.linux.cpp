@@ -120,8 +120,18 @@ namespace dsn
 
             _looper = get_io_looper(node(), ctx.queue, ctx.mode);
 
-            dassert(channel == RPC_CHANNEL_TCP || channel == RPC_CHANNEL_UDP,
-                "invalid given channel %s", channel.to_string());
+            if (channel != RPC_CHANNEL_TCP && channel != RPC_CHANNEL_UDP)
+            {
+                // channel is a customizable_id that can be set from configuration
+                // (network.server.port().<CHANNEL> = <provider>), so a channel other
+                // than TCP/UDP is a recoverable misconfiguration, not a programming
+                // error. Abort here would coredump the whole host at startup; return a
+                // clean error via this function's existing error_code channel instead
+                // (mirrors the emulator sim_network_provider::start guard).
+                derror("invalid channel %s for hpc network provider, only TCP and UDP are supported",
+                       channel.to_string());
+                return ERR_NOT_IMPLEMENTED;
+            }
 
             _address.assign_ipv4(get_local_ipv4(), port);
 
@@ -135,7 +145,7 @@ namespace dsn
                 _listen_fd = create_tcp_socket(&addr);
                 if (_listen_fd == -1)
                 {
-                    dassert(false, "cannot create listen socket");
+                    derror("cannot create listen socket");
                     return ERR_NETWORK_START_FAILED;
                 }
 
@@ -149,6 +159,8 @@ namespace dsn
                 if (listen(_listen_fd, SOMAXCONN) != 0)
                 {
                     dwarn("listen failed, err = %s", strerror(errno));
+                    close_socket(_listen_fd);
+                    _listen_fd = -1;
                     return ERR_NETWORK_START_FAILED;
                 }
 
@@ -158,10 +170,19 @@ namespace dsn
                 };
 
                 // bind for accept
-                _looper->bind_io_handle((dsn_handle_t)(intptr_t)_listen_fd, &_accept_event.callback,
-                    EPOLLIN | EPOLLET,
-                    nullptr // network_provider is a global object
+                error_code err =
+                    _looper->bind_io_handle((dsn_handle_t)(intptr_t)_listen_fd,
+                                            &_accept_event.callback,
+                                            EPOLLIN | EPOLLET,
+                                            nullptr // network_provider is a global object
                     );
+                if (err != ERR_OK)
+                {
+                    derror("bind listen socket to hpc io looper failed, err = %s", err.to_string());
+                    close_socket(_listen_fd);
+                    _listen_fd = -1;
+                    return ERR_NETWORK_START_FAILED;
+                }
             }
 
             return ERR_OK;
@@ -175,7 +196,14 @@ namespace dsn
             addr.sin_port = 0;
 
             auto sock = create_tcp_socket(&addr);
-            dassert(sock != -1, "create client tcp socket failed!");
+            if (sock == -1)
+            {
+                // do not abort on a recoverable socket-creation failure (e.g. fd
+                // exhaustion / EMFILE); construct a half-open client session that
+                // will fail gracefully at connect() time, mirroring how the asio
+                // provider defers the socket to connect time
+                derror("create client tcp socket failed!");
+            }
             message_parser_ptr parser(new_message_parser(_client_hdr_format));
             auto client = new hpc_rpc_session(sock, parser, *this, server_addr, true);
             rpc_session_ptr c(client);
@@ -470,7 +498,13 @@ namespace dsn
             : rpc_session(net, remote_addr, parser, is_client),
              _socket(sock)
         {
-            dassert(sock != -1, "invalid given socket handle");
+            if (sock == -1)
+            {
+                // a client session may be constructed with an invalid socket when
+                // create_tcp_socket failed (e.g. fd exhaustion); do not abort. The
+                // session stays half-open and connect() will fail it gracefully.
+                derror("invalid given socket handle");
+            }
             _sending_signature = 0;
             _sending_buffer_start_index = 0;
             _looper = nullptr;
@@ -591,7 +625,15 @@ namespace dsn
             if (!try_connecting())
                 return;
 
-            dassert(_socket != -1, "invalid given socket handle");
+            if (_socket == -1)
+            {
+                // the socket was never created (create_tcp_socket failed at session
+                // construction time); fail the connect gracefully instead of aborting,
+                // mirroring the ::connect() failure path below.
+                dwarn("(invalid socket) connect failed");
+                on_failure(true);
+                return;
+            }
 
             struct sockaddr_in addr;
             addr.sin_family = AF_INET;

@@ -224,9 +224,16 @@ namespace dsn
             struct kevent e;
             EV_SET(&e, _local_notification_fd, EVFILT_USER, 0, (NOTE_FFCOPY | NOTE_TRIGGER), 0, &_local_notification_callback);
 
-            if (kevent(_io_queue, &e, 1, nullptr, 0, nullptr) == -1)
+            while (kevent(_io_queue, &e, 1, nullptr, 0, nullptr) == -1)
             {
-                dassert(false, "post local notification via eventfd failed, err = %s", strerror(errno));
+                if (errno == EINTR)
+                {
+                    // interrupted by a signal, retry
+                    continue;
+                }
+                // any other error is unexpected but must not abort the whole process
+                derror("post local notification via kevent failed, err = %s", strerror(errno));
+                break;
             }
             dinfo("notify local");
         }
@@ -297,11 +304,12 @@ namespace dsn
 
         void io_looper::loop_worker()
         {
+            struct kevent events[IO_LOOPER_MAX_EVENT_COUNT];
             struct timespec ts = { 0, 1000000 };
 
             while (true)
             {
-                int nfds = kevent(_io_queue, nullptr, 0, _events, IO_LOOPER_MAX_EVENT_COUNT, &ts); // 1ms for timers
+                int nfds = kevent(_io_queue, nullptr, 0, events, IO_LOOPER_MAX_EVENT_COUNT, &ts); // 1ms for timers
                 if (nfds == 0) // timeout
                 {
                     handle_local_queues();
@@ -322,9 +330,9 @@ namespace dsn
 
                 for (int i = 0; i < nfds; i++)
                 {
-                    dassert((_events[i].flags & EV_ERROR) == 0, "kevent should not be set EV_ERROR here.");
-                    auto cb = (io_loop_callback*)_events[i].udata;
-                    dinfo("kevent get events 0x%x, cb = %p", _events[i].filter, cb);
+                    dassert((events[i].flags & EV_ERROR) == 0, "kevent should not be set EV_ERROR here.");
+                    auto cb = (io_loop_callback*)events[i].udata;
+                    dinfo("kevent get events 0x%x, cb = %p", events[i].filter, cb);
 
                     uintptr_t cb0 = (uintptr_t)cb;
 
@@ -352,21 +360,21 @@ namespace dsn
 
                         if (robj)
                         {
-                            (*cb)(0, 0, (uintptr_t)&_events[i]);
+                            (*cb)(0, 0, (uintptr_t)&events[i]);
                             robj->release_ref();
                         }
                         else
                         {
                             // context is gone (unregistered), let's skip
                             dwarn("kevent event 0x%x skipped as session is gone, cb = %p",
-                                _events[i].filter,
+                                events[i].filter,
                                 cb
                                 );
                         }
                     }
                     else
                     {
-                        (*cb)(0, 0, (uintptr_t)&_events[i]);
+                        (*cb)(0, 0, (uintptr_t)&events[i]);
                     }
                 }
             }

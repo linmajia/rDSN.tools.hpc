@@ -77,14 +77,28 @@ hpc_aio_provider::hpc_aio_provider(disk_engine* disk, aio_provider* inner_provid
     {
         int64_t finished_aio = 0;
 
-        if (read(_event_fd, &finished_aio, sizeof(finished_aio)) != sizeof(finished_aio))
+        ssize_t nr;
+        while ((nr = read(_event_fd, &finished_aio, sizeof(finished_aio))) != (ssize_t)sizeof(finished_aio))
         {
+            if (nr >= 0)
+            {
+                // short/EOF read: nothing valid to process
+                return;
+            }
+            if (errno == EINTR)
+            {
+                // interrupted by a signal; retry so the edge-triggered (EPOLLET)
+                // wakeup is not lost
+                continue;
+            }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
 
-            dassert(false, "read number of aio completion from eventfd failed, err = %s",
+            // any other error is unexpected but must not abort the whole process
+            derror("read number of aio completion from eventfd failed, err = %s",
                 strerror(errno)
                 );
+            return;
         }
 
         struct io_event events[1];
@@ -96,12 +110,21 @@ hpc_aio_provider::hpc_aio_provider(disk_engine* disk, aio_provider* inner_provid
             tms.tv_sec = 0;
             tms.tv_nsec = 0;
 
-            ret = io_getevents(_ctx, 1, 1, events, &tms);
-            dassert(ret == 1, "aio must return 1 event as we already got "
-                "notification from eventfd");
+            do
+            {
+                ret = io_getevents(_ctx, 1, 1, events, &tms);
+            } while (ret == -EINTR);
+
+            if (ret != 1)
+            {
+                // could not retrieve the expected completion event; do not abort,
+                // just stop draining this batch
+                derror("io_getevents returned %d, expected 1 event", ret);
+                break;
+            }
 
             struct iocb *io = events[0].obj;
-            complete_aio(io, static_cast<int>(events[0].res), static_cast<int>(events[0].res2));
+            complete_aio(io, static_cast<int64_t>(events[0].res), static_cast<int64_t>(events[0].res2));
         }
     };
 
@@ -122,7 +145,10 @@ void hpc_aio_provider::start(io_modifer& ctx)
 hpc_aio_provider::~hpc_aio_provider()
 {
     auto ret = io_destroy(_ctx);
-    dassert(ret == 0, "io_destroy error, err = %s", strerror(-ret));
+    if (ret != 0)
+    {
+        derror("io_destroy error, err = %s", strerror(-ret));
+    }
 
     close_fd(_event_fd);
 }
@@ -254,19 +280,31 @@ error_code hpc_aio_provider::aio_internal(aio_task* aio_tsk, bool async, /*out*/
     }
 }
 
-void hpc_aio_provider::complete_aio(struct iocb* io, int bytes, int err)
+void hpc_aio_provider::complete_aio(struct iocb* io, int64_t res, int64_t res2)
 {
     linux_disk_aio_context* aio = CONTAINING_RECORD(io, linux_disk_aio_context, cb);
     error_code ec;
-    if (err != 0)
+    uint32_t bytes = 0;
+    if (res < 0)
     {
-        derror("aio error, err = %s", strerror(err));
+        // io_getevents reports a failed operation as a negative errno in res; res2 is a
+        // secondary status that libaio leaves at 0 for virtually all errors. The old code
+        // only checked res2, so a real I/O failure (res < 0) slipped through as a spurious
+        // ERR_HANDLE_EOF with a negative byte count. Decode res directly here.
+        derror("aio error, err = %s", strerror(static_cast<int>(-res)));
         ec = ERR_FILE_OPERATION_FAILED;
+    }
+    else if (res == 0)
+    {
+        // a zero-byte transfer on a read is end-of-file
+        ec = ERR_HANDLE_EOF;
     }
     else
     {
-        ec = bytes > 0 ? ERR_OK : ERR_HANDLE_EOF;
+        ec = ERR_OK;
+        bytes = static_cast<uint32_t>(res);
     }
+    (void)res2;
 
     if (!aio->evt)
     {

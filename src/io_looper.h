@@ -148,10 +148,7 @@ namespace dsn
             int                       _io_queue;
 
 # define IO_LOOPER_MAX_EVENT_COUNT 128
-# ifdef __linux__
-            struct epoll_event        _events[IO_LOOPER_MAX_EVENT_COUNT];
-# elif defined(__APPLE__) || defined(__FreeBSD__)
-            struct kevent             _events[IO_LOOPER_MAX_EVENT_COUNT];
+# if defined(__APPLE__) || defined(__FreeBSD__)
             typedef std::unordered_set<short> kqueue_filters;
             kqueue_filters            _filters;
 # endif

@@ -69,13 +69,24 @@ namespace dsn
             int fd = (int)(intptr_t)(handle);
 
             int flags = fcntl(fd, F_GETFL, 0);
-            dassert (flags != -1, "fcntl failed, err = %s, fd = %d", strerror(errno), fd);
+            if (flags == -1)
+            {
+                // a recoverable OS error on an untrusted/closed fd must not abort the
+                // whole process; no _io_sessions registration has happened yet, so a
+                // clean early return is safe.
+                derror("fcntl(F_GETFL) failed, err = %s, fd = %d", strerror(errno), fd);
+                return ERR_BIND_IOCP_FAILED;
+            }
 
             if (!(flags & O_NONBLOCK))
             {
                 flags |= O_NONBLOCK;
                 flags = fcntl(fd, F_SETFL, flags);
-                dassert(flags != -1, "fcntl failed, err = %s, fd = %d", strerror(errno), fd);
+                if (flags == -1)
+                {
+                    derror("fcntl(F_SETFL) failed, err = %s, fd = %d", strerror(errno), fd);
+                    return ERR_BIND_IOCP_FAILED;
+                }
             }
 
             uintptr_t cb0 = (uintptr_t)cb;
@@ -142,16 +153,30 @@ namespace dsn
         void io_looper::notify_local_execution()
         {
             int64_t c = 1;
-            if (::write(_local_notification_fd, &c, sizeof(c)) < 0)
+            while (::write(_local_notification_fd, &c, sizeof(c)) < 0)
             {
-                dassert(false, "post local notification via eventfd failed, err = %s", strerror(errno));
+                if (errno == EINTR)
+                {
+                    // interrupted by a signal, retry
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    // the eventfd counter is already saturated (EFD_NONBLOCK); the
+                    // pending increment is subsumed by the outstanding count, so the
+                    // looper will still wake up. Nothing more to do.
+                    break;
+                }
+                // any other error is unexpected but must not abort the whole process
+                derror("post local notification via eventfd failed, err = %s", strerror(errno));
+                break;
             }
             dinfo("notify local");
         }
 
         void io_looper::create_completion_queue()
         {
-            const int max_event_count = sizeof(_events) / sizeof(struct epoll_event);
+            const int max_event_count = IO_LOOPER_MAX_EVENT_COUNT;
 
             _io_queue = epoll_create(max_event_count);
 
@@ -225,11 +250,12 @@ namespace dsn
 
         void io_looper::loop_worker()
         {
-            const int max_event_count = sizeof(_events) / sizeof(struct epoll_event);
+            struct epoll_event events[IO_LOOPER_MAX_EVENT_COUNT];
+            const int max_event_count = IO_LOOPER_MAX_EVENT_COUNT;
 
             while (true)
             {
-                int nfds = epoll_wait(_io_queue, _events, max_event_count, 1); // 1ms for timers
+                int nfds = epoll_wait(_io_queue, events, max_event_count, 1); // 1ms for timers
                 if (nfds == 0) // timeout
                 {
                     handle_local_queues();
@@ -249,8 +275,8 @@ namespace dsn
 
                 for (int i = 0; i < nfds; i++)
                 {
-                    auto cb = (io_loop_callback*)_events[i].data.ptr;
-                    dinfo("epoll_wait get events 0x%x, cb = %p", _events[i].events, cb);
+                    auto cb = (io_loop_callback*)events[i].data.ptr;
+                    dinfo("epoll_wait get events 0x%x, cb = %p", events[i].events, cb);
 
                     uintptr_t cb0 = (uintptr_t)cb;
 
@@ -278,21 +304,21 @@ namespace dsn
 
                         if (robj)
                         {
-                            (*cb)(0, 0, (uintptr_t)_events[i].events);
+                            (*cb)(0, 0, (uintptr_t)events[i].events);
                             robj->release_ref();
                         }
                         else
                         {
                             // context is gone (unregistered), let's skip
                             dwarn("epoll_wait event 0x%x skipped as session is gone, cb = %p",
-                                _events[i].events,
+                                events[i].events,
                                 cb
                                 );
                         }
                     }
                     else
                     {
-                        (*cb)(0, 0, (uintptr_t)_events[i].events);
+                        (*cb)(0, 0, (uintptr_t)events[i].events);
                     }
                 }
             }
